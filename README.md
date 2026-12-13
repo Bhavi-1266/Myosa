@@ -1,35 +1,8 @@
-# Myosa_3
+# MYOSA motion monitor
 
-## Overview
-MYOSA is an ESP32-based wearable health monitor with:
-- Step counting
-- Seizure detection
-- Fall detection
-- Real-time data upload to Firebase Realtime Database
-- A web dashboard (Chart.js) to visualize sessions and control the device (buzzer, step counting)
+[Open the motion dashboard](https://bhavi-1266.github.io/Myosa/)
 
-The project contains firmware for ESP32 and a static web app that can be served locally or hosted on Firebase Hosting.
-
-## Repository structure
-```text
-AppCode/
-  firebase.json            # Firebase Hosting config (public directory)
-  public/
-    index.html             # Dashboard UI (Chart.js + controls)
-    script.js              # Frontend logic (Firebase client, charts, controls)
-    style.css              # Dashboard styles
-  y/
-    index.html, 404.html   # Alt/static pages (unused by Hosting config)
-
-Project_code/
-  Main_code/
-    Main_code.ino          # Primary ESP32 firmware (WiFi + Firebase RTDB + sensors)
-  claude/claude.ino        # Earlier firmware variant
-  peprpexlity.ino          # Minimal motion-detection prototype
-  proejctcode_building.ino # Intermediate experiment
-
-Old_reference.ino          # Legacy prototype – useful for reference
-```
+MYOSA records acceleration and counts steps on an ESP32 wearable. The React dashboard displays sessions from Firebase Realtime Database. It opens with a labeled synthetic recording so the graphs can be explored without a connected device. Select **Firebase** and sign in with an authorized email/password monitoring account to view device sessions and use the buzzer and step-count controls.
 
 ## Hardware
 - ESP32 DevKit (WiFi capable)
@@ -46,8 +19,8 @@ Old_reference.ino          # Legacy prototype – useful for reference
 
 ## Cloud prerequisites (Firebase)
 1. Create a Firebase project.
-2. Enable Realtime Database (in test mode for development only). Region can be default.
-3. Create an Email/Password user if using authenticated RTDB writes from the device.
+2. Enable Realtime Database and configure access rules for your project.
+3. Enable Email/Password authentication. Create separate device and monitoring accounts with the required database permissions.
 4. Note the following values for the firmware:
    - API key
    - Database URL (e.g. `https://<project-id>-default-rtdb.firebaseio.com`)
@@ -55,8 +28,9 @@ Old_reference.ino          # Legacy prototype – useful for reference
 
 ### RTDB paths used by the firmware
 - `/initialSessionID` (int) → firmware reads/increments and builds a path like `/DataCollection/Session_<n>`
-- `/DataCollection/Session_<n>/sensorData` (object of `{timestamp_ms: net_accel_g}`)
+- `/DataCollection/Session_<n>/sensorData` (pushed batches of `{uptime_ms: acceleration_g}`)
 - `/DataCollection/Session_<n>/stepCount` (int)
+- `/DataCollection/Session_<n>/lastUpload` (server timestamp in milliseconds)
 - `/StepDetect` (bool) → toggles local step counting mode
 - `/FindMy` (bool) → when true, device buzzes and resets the flag to false
 
@@ -78,125 +52,29 @@ Target sketch: `Project_code/Main_code/Main_code.ino`
 - `oled` driver compatible with `SSD1306` interface used in code as `oLed` and `SSD1306_WHITE`
 - `ArduinoJson` (indirectly used via Firebase JSON helpers; typically bundled with FirebaseESP32)
 
-### Configure credentials
-Open `Project_code/Main_code/Main_code.ino` and set:
-```c++
-#define WIFI_SSID "<your-ssid>"
-#define WIFI_PASSWORD "<your-password>"
-#define API_KEY "<your-firebase-api-key>"
-#define DATABASE_URL "https://<your-project-id>-default-rtdb.firebaseio.com"
-#define USER_EMAIL "<device-user@email>"
-#define USER_PASSWORD "<device-user-password>"
+### Configure and flash
+Copy `Project_code/Main_code/device_config.example.h` to `device_config.h` beside the sketch. Fill in the Wi-Fi and Firebase fields locally. The example builds in offline mode. Initialize `/initialSessionID` to an integer in the RTDB before the first upload. Flash `Project_code/Main_code/Main_code.ino` and open the serial monitor at 115200 baud.
+
+The primary sketch starts sensing after sensor calibration while Wi-Fi connects asynchronously. It retries a lost network every 15 seconds and retains the latest 300 samples in RAM. Longer outages overwrite older samples. Successful batches set a Firebase server timestamp at `lastUpload`. Older sketches lack this field, so their upload time displays as unknown. A separate FreeRTOS task handles Wi-Fi association, authentication and synchronous database requests so an unreachable cloud service cannot hold up the sensor loop. Local step counting starts enabled and follows the stored control flag once connected. Earlier experimental sketches are under `Project_code/`.
+
+## Dashboard development
+
+From `AppCode/` with Node 22.12 or newer:
+
+```sh
+npm ci
+npm run dev
 ```
 
-Replace any hardcoded placeholders currently present. Never commit real secrets.
+`npm run build` creates a static site in `AppCode/dist/`. Use `npm run preview` to inspect the production build. The web client's Firebase project configuration is in `AppCode/src/database.js`. Reads and device commands use the configured database rules.
 
-### Flash and run
-1. Connect ESP32 via USB.
-2. Select the correct COM port.
-3. Upload `Main_code.ino`.
-4. Open Serial Monitor at 115200 baud to verify:
-   - WiFi connected
-   - Firebase initialized
-   - Session path created
-   - Periodic uploads every ~5s
+The acceleration trace uses elapsed seconds and supports 15-second, 60-second and full-session views. The amplitude distribution, peak and CSV export cover the entire selected recording. The client reads a shallow session index and subscribes to the selected recording. Both timestamp maps and pushed batches are supported.
 
-### Runtime behavior
-- Reads MPU6050 at ~50 Hz, computes net acceleration, buffers up to 300 points, pushes a JSON batch to `/DataCollection/Session_<n>/sensorData`.
-- Sends `/DataCollection/Session_<n>/stepCount` periodically.
-- Listens for `/StepDetect` and `/FindMy` flags.
-- Buzzer on GPIO 12 for alerts and Find-My.
-- OLED shows live status and alerts.
+## GitHub Pages
 
-## Web Dashboard
-Location: `AppCode/public/`
-
-Features:
-- Lists available sessions
-- Shows line chart of sensor data with Chart.js
-- Displays step count, data points, duration
-- Control buttons for "Find My" (buzzer) and toggling step counting
-
-### Live site
-- Primary: `https://myosa-3.web.app`
-- Alternate (auth domain): `https://myosa-3.firebaseapp.com`
-
-If your hosting target uses a custom domain, add it here as well.
-
-### How to use the website (controls and displays)
-- Sessions list:
-  - Autoloads from `/DataCollection` and renders buttons named like `Session_<n>`.
-  - Click a session to load its data; the active button is highlighted.
-  - The page refreshes the selected session every ~1s.
-- Controls:
-  - Buzzer button (`Find My`): toggles `/FindMy` true/false. Device buzzes when true, then resets to false.
-  - Step counting button: toggles `/StepDetect` true/false to enable on-device step counting.
-- Stats shown:
-  - `Total Steps`: reads `stepCount` from the selected session.
-  - `Data Points`: total samples processed in the selected session.
-  - `Session Duration`: difference between first and last sensor timestamps.
-  - `Active Session`: the currently selected session name.
-- Chart:
-  - Plots scaled acceleration derived from session `sensorData` values.
-  - Scaling: `(value - 1.0) * 1000` for visibility around 1g baseline.
-  - X-axis uses human-readable times from timestamps; updates on each refresh.
-
-### Local development options
-Any static server works (module scripts require HTTP, not file://):
-
-- Python
-  ```bash
-  cd AppCode/public
-  python -m http.server 5000
-  # visit http://localhost:5000
-  ```
-
-- Node (serve)
-  ```bash
-  npx serve AppCode/public -p 5000
-  # visit http://localhost:5000
-  ```
-
-Ensure `script.js` has your Firebase Web SDK config and points to the same RTDB paths used by the firmware.
-
-### Firebase Hosting (optional)
-Prereq: Firebase CLI
-```bash
-npm i -g firebase-tools
-firebase login
-```
-
-Deploy from `AppCode/` (hosting public folder is `public/` per `firebase.json`):
-```bash
-cd AppCode
-firebase init hosting  # if not already initialized for your project
-firebase deploy --only hosting
-```
-
-## Data model
-```text
-/
-  initialSessionID: int
-  StepDetect: bool
-  FindMy: bool
-  DataCollection/
-    Session_<n>/
-      sensorData/
-        <timestamp_ms>: <net_accel_g>
-      stepCount: int
-```
-
-## Troubleshooting
-- WiFi fails to connect: check SSID/password and 2.4GHz availability.
-- Firebase errors: verify API key, Database URL, and device user credentials. Check RTDB rules.
-- Empty chart: confirm device is uploading under the same project and that `script.js` reads from the correct paths.
-- OLED blank: confirm the `oled` library and wiring; ensure I2C address matches (MPU6050 at 0x69).
-- No sensor data: check MPU6050 wiring and power; verify I2C lines and pull-ups if necessary.
+Select **Settings → Pages → Build and deployment → GitHub Actions**. The workflow builds pull requests and publishes the dashboard on pushes to `main`. Relative asset URLs support the repository subpath. The deployed artifact contains the built frontend. Optional Firebase Hosting uses the same `dist` directory.
 
 ## Safety and security
 - Do not publish real credentials. Use environment-specific secrets.
 - Tighten RTDB security rules for production.
 - Thresholds for seizure/fall detection are tuned for testing; validate clinically before real-world use.
-
-## License
-Add your license of choice here.

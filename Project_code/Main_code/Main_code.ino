@@ -12,6 +12,7 @@
 #include "time.h"
 
 #include <Arduino.h>
+#include <atomic>
 #include <WiFi.h>
 #include <FirebaseESP32.h>
 // Provide the token generation process info.
@@ -21,21 +22,11 @@
 
 // ------------- Firebase stuff -----------------
 
-/* 1. Define the WiFi credentials */
-#define WIFI_SSID "BHAVY2"
-#define WIFI_PASSWORD "Bms@12666"
-
-// For the following credentials, see examples/Authentications/SignInAsUser/EmailPassword/EmailPassword.ino
-
-/* 2. Define the API Key */
-#define API_KEY "AIzaSyByS6w7S7xJol6hBMkEH6QK0DNHsa6c5CU"
-
-/* 3. Define the RTDB URL */
-#define DATABASE_URL "https://myosa-3-default-rtdb.firebaseio.com" //<databaseName>.firebaseio.com or <databaseName>.<region>.firebasedatabase.app
-
-/* 4. Define the user Email and password that alreadey registerd or added in your project */
-#define USER_EMAIL "Bhavy_mr@cs.iitr.ac.in"
-#define USER_PASSWORD "Bhavy@2006"
+#if __has_include("device_config.h")
+#include "device_config.h"
+#else
+#include "device_config.example.h"
+#endif
 
 // Define Firebase Data object
 FirebaseData fbdo;
@@ -45,7 +36,9 @@ FirebaseConfig config;
 
 unsigned long sendDataPrevMillis = 0;
 
-unsigned long count = 0;
+constexpr unsigned long WIFI_RETRY_MS = 15000;
+unsigned long lastWifiAttempt = 0;
+bool firebaseStarted = false;
 
 //-----------------------------------------------
 
@@ -104,46 +97,54 @@ struct SensorData {
 SensorData dataBuffer[MAX_DATA_POINTS];
 int dataCount = 0;
 
-void setSessionIDFromTime() {
-    if (Firebase.getInt(fbdo,"/initialSessionID")) {
-            int NewSessionID;
-            NewSessionID = fbdo.to<int>();
-            Serial.print("NEWSESSIONID : ");
-            Serial.println(NewSessionID);
-            sessionID= String(NewSessionID);
-            NewSessionID++;
-            sessionID="/DataCollection/Session_"+sessionID;
-            Firebase.setInt(fbdo, "/initialSessionID", NewSessionID);
-        } else {
-            Serial.println("getInt failed: " + fbdo.errorReason());
-        }
+int nextSample = 0;
+uint32_t samplesWritten = 0;
+portMUX_TYPE bufferLock = portMUX_INITIALIZER_UNLOCKED;
+SensorData uploadBatch[MAX_DATA_POINTS];  // Owned by the cloud worker.
+std::atomic<int> reportedSteps{0};
+std::atomic<bool> locateRequested{false};
 
-    Serial.print("Session ID set to: ");
-    Serial.println(sessionID);
+bool openCloudSession() {
+  if (!Firebase.getInt(fbdo, "/initialSessionID")) return false;
+  int id = fbdo.to<int>();
+  if (!Firebase.setInt(fbdo, "/initialSessionID", id + 1)) return false;
+  sessionID = "/DataCollection/Session_" + String(id);
+  return true;
 }
 
 void bufferSensorData(float sensorValue) {
-  if (dataCount < MAX_DATA_POINTS) {
-    dataBuffer[dataCount].timestamp = millis(); 
-    dataBuffer[dataCount].value = sensorValue;
-    dataCount++;
-  } else {
-    return;
-  }
+  const unsigned long timestamp = millis();
+  portENTER_CRITICAL(&bufferLock);
+  dataBuffer[nextSample] = {timestamp, sensorValue};
+  samplesWritten++;
+  nextSample = (nextSample + 1) % MAX_DATA_POINTS;
+  if (dataCount < MAX_DATA_POINTS) dataCount++;
+  portEXIT_CRITICAL(&bufferLock);
 }
 
 bool sendBufferedData() {
-  FirebaseJson json;
-  
-  for (int i = 0; i < dataCount; i++) {
-    String key = String(dataBuffer[i].timestamp);
-    json.set(key.c_str(), dataBuffer[i].value);
+  portENTER_CRITICAL(&bufferLock);
+  int batchSize = dataCount;
+  uint32_t snapshotEnd = samplesWritten;
+  for (int i = 0; i < batchSize; i++) {
+    int index = (nextSample + MAX_DATA_POINTS - batchSize + i) % MAX_DATA_POINTS;
+    uploadBatch[i] = dataBuffer[index];
   }
-  String path = "/" + sessionID + "/sensorData";
+  portEXIT_CRITICAL(&bufferLock);
+  if (!batchSize) return false;
 
+  FirebaseJson json;
+  for (int i = 0; i < batchSize; i++) {
+    String key = String(uploadBatch[i].timestamp);
+    json.set(key.c_str(), uploadBatch[i].value);
+  }
+  String path = sessionID + "/sensorData";
   if (Firebase.pushJSON(fbdo, path, json)) {
-    Serial.println("Batch upload successful");
-    dataCount = 0;   
+    // Keep everything sampled while Firebase was sending the snapshot.
+    portENTER_CRITICAL(&bufferLock);
+    uint32_t added = samplesWritten - snapshotEnd;
+    dataCount = added < MAX_DATA_POINTS ? added : MAX_DATA_POINTS;
+    portEXIT_CRITICAL(&bufferLock);
     return true;
   } else {
     Serial.println("Upload failed: " + fbdo.errorReason());
@@ -174,7 +175,7 @@ int stepCount = 0;
 bool step_L_peak_achieved = false;
 bool step_H_peak_achieved = false;
 float threshold_step = 0.850;
-bool step_detect = false;
+std::atomic<bool> step_detect{true};
 
 // System variables
 enum SystemMode { MODE_MONITORING, MODE_STEP_COUNT, MODE_SEIZURE_ALERT, MODE_FALL_ALERT };
@@ -202,6 +203,8 @@ void showErrorScreen(const char* error);
 void buzzAlert(int numBuzz, int duration);
 void logHealthData();
 void readSensorData();
+
+void cloudWorker(void* parameter);
 
 void setup() {
     Serial.begin(115200);
@@ -241,21 +244,27 @@ void setup() {
         while(1);
     }
 
-    //wifi 
-    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-    Serial.print("Connecting to Wi-Fi");
-    while (WiFi.status() != WL_CONNECTED)
-    {
-        Serial.print(".");
-        delay(300);
+    if (WIFI_SSID[0]) {
+      if (xTaskCreate(cloudWorker, "myosa-cloud", 16384, nullptr, 1, nullptr) != pdPASS) {
+        Serial.println("Cloud task unavailable. Monitoring locally.");
+      }
     }
-    Serial.println();
-    Serial.print("Connected with IP: ");
-    Serial.println(WiFi.localIP());
-    Serial.println();
+    pinMode(BUZZER_PIN, OUTPUT);
+    digitalWrite(BUZZER_PIN, LOW);
+    Serial.println("Starting comprehensive health monitoring...");
+}
 
-    //firebase signup
-    /* Assign the api key (required) */
+bool cloudReady() {
+  if (!WIFI_SSID[0]) return false;
+  if (WiFi.status() != WL_CONNECTED) {
+    if (millis() - lastWifiAttempt >= WIFI_RETRY_MS) {
+      lastWifiAttempt = millis();
+      WiFi.reconnect();
+    }
+    return false;
+  }
+  if (!API_KEY[0] || !DATABASE_URL[0] || !USER_EMAIL[0] || !USER_PASSWORD[0]) return false;
+  if (!firebaseStarted) {
     config.api_key = API_KEY;
 
     /* Assign the user sign in credentials */
@@ -267,61 +276,46 @@ void setup() {
 
     config.token_status_callback = tokenStatusCallback; // see addons/TokenHelper.h
 
-    Firebase.reconnectNetwork(true);
+    Firebase.reconnectNetwork(false);
     fbdo.setBSSLBufferSize(4096 , 1024 );
 
     Firebase.begin(&config, &auth);
 
     Firebase.setDoubleDigits(5);
     
-    // NTP Time sync with proper wait
-    
-    Serial.println();
+    firebaseStarted = true;
+  }
+  return Firebase.ready();
+}
 
-    setSessionIDFromTime();
-    Firebase.setBool(fbdo,  "/StepDetect", step_detect);
+void syncCloudData() {
+  if (!sessionID.length() && !openCloudSession()) return;
+  if (Firebase.getBool(fbdo, "/StepDetect")) {
+    step_detect.store(fbdo.to<bool>());
+  }
+  if (Firebase.getBool(fbdo, "/FindMy") && fbdo.to<bool>()) {
+    locateRequested.store(true);
+    Firebase.setBool(fbdo, "/FindMy", false);
+  }
+  Firebase.setInt(fbdo, sessionID + "/stepCount", reportedSteps.load());
+  if (sendBufferedData()) Firebase.setTimestamp(fbdo, sessionID + "/lastUpload");
+}
 
-    pinMode(BUZZER_PIN, OUTPUT);
-    digitalWrite(BUZZER_PIN, LOW);
-    Serial.println("Starting comprehensive health monitoring...");
+void cloudWorker(void* parameter) {
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(false);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  lastWifiAttempt = millis();
+  for (;;) {
+    if (cloudReady() && (millis() - sendDataPrevMillis >= 5000 || !sendDataPrevMillis)) {
+      sendDataPrevMillis = millis();
+      syncCloudData();
+    }
+    vTaskDelay(pdMS_TO_TICKS(100));
+  }
 }
 
 void loop() {
-  // Check Firebase connection and send data every 5 seconds
-  if (Firebase.ready() && (millis() - sendDataPrevMillis > 5000 || sendDataPrevMillis == 0)) {
-    sendDataPrevMillis = millis();
-
-    // Retrieve StepDetect flag
-    if (Firebase.getBool(fbdo, "/StepDetect")) {
-      step_detect = fbdo.to<bool>();
-    } else {
-      Serial.println("getBool StepDetect failed: " + fbdo.errorReason());
-    }
-
-    // Retrieve FindMy flag
-    bool findMy = false;
-    if (Firebase.getBool(fbdo,  "/FindMy")) {
-      findMy = fbdo.to<bool>();
-    } else {
-      Serial.println("getBool FindMy failed: " + fbdo.errorReason());
-    }
-    if (findMy) {
-      buzzAlert(5, 4000);  // 5 short buzzes of 5ms
-      Firebase.setBool(fbdo, "/FindMy", false);
-    }
-
-    // Update step count in the database
-      Firebase.setInt(fbdo, "/" + sessionID + "/stepCount", stepCount);
-    
-
-    // Send buffered sensor data
-    if (sendBufferedData()) {
-      Serial.println("Data sent OK");
-    } else {
-      Serial.println("Send failed");
-    }
-  }
-
   // Read sensor data from MPU6050
   readSensorData();
 
@@ -333,7 +327,8 @@ void loop() {
     step_L_peak_achieved = false;    // Reset step detection state
   }
 
-  // Trigger buzzer if FindMy flag is set
+  reportedSteps.store(stepCount);
+  if (locateRequested.exchange(false)) buzzAlert(3, 80);
   
 
   // Process seizure and fall detection
@@ -587,7 +582,7 @@ void updateDisplay() {
             display.print("Status: NORMAL");
             
             display.setCursor(0, 48);
-            display.print("Monitoring...");
+            display.print(WiFi.status() == WL_CONNECTED ? "WiFi connected" : "WiFi offline");
             break;
         }
             
@@ -648,7 +643,7 @@ void showStartupScreen() {
     display.setCursor(0, 52);
     display.print("Initializing...");
     display.display();
-    delay(3000);
+
 }
 
 void showErrorScreen(const char* error) {

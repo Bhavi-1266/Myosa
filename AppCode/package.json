@@ -1,0 +1,21 @@
+{
+  "name": "myosa-monitor",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build --base=./",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@firebase/app": "0.13.2",
+    "@firebase/auth": "1.10.8",
+    "@firebase/database": "1.0.20",
+    "chart.js": "^4.5.1",
+    "react": "19.2.7",
+    "react-dom": "19.2.7"
+  },
+  "devDependencies": {
+    "vite": "7.3.6"
+  }
+}

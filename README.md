@@ -72,7 +72,7 @@ The acceleration trace uses elapsed seconds and supports 15-second, 60-second an
 
 ## GitHub Pages
 
-Select **Settings → Pages → Build and deployment → GitHub Actions**. The workflow builds pull requests and publishes the dashboard on pushes to `main`. Relative asset URLs support the repository subpath. The deployed artifact contains the built frontend. Optional Firebase Hosting uses the same `dist` directory.
+The publishing source is the root of the `gh-pages` branch. The workflow builds pull requests. On a push to `main`, it updates that branch with the production build and requests publication. Relative asset URLs support the repository subpath. The deployed artifact contains the built frontend. Optional Firebase Hosting uses the same `dist` directory.
 
 ## Safety and security
 - Do not publish real credentials. Use environment-specific secrets.
